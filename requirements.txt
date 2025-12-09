@@ -1,0 +1,9 @@
+Flask
+psycopg2-binary
+SQLAlchemy
+pydantic
+requests
+feedparser
+google-generativeai
+python-dotenv
+pytest
