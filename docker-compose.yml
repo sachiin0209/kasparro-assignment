@@ -1,3 +1,5 @@
+version: "3"
+
 services:
   db:
     image: postgres
@@ -15,5 +17,6 @@ services:
       - .env        # ← load GEMINI_API_KEY from .env only
     environment:
       DB_URL: postgresql://postgres:postgres@db:5432/etl_db
+      PYTHONPATH: /app   
     ports:
       - "8000:8000"

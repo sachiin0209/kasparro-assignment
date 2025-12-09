@@ -1,134 +1,102 @@
-# from flask import Blueprint, jsonify
-# from core.db import run_query
-# from core.utils import generate_request_id, now_ms
+from flask import Blueprint, request, jsonify
+import time
+import uuid
 
-# bp = Blueprint("api", __name__)
-
-
-# @bp.get("/data")
-# def get_data():
-#     start = now_ms()
-
-#     # Fetch rows as mappings (dict-like)
-#     rows = run_query(
-#         "SELECT id, source, text, created_at FROM unified_data ORDER BY id DESC LIMIT 50"
-#     ).mappings().all()
-
-#     # Convert RowMapping -> plain dict
-#     data = [dict(row) for row in rows]
-
-#     return jsonify({
-#         "request_id": generate_request_id(),
-#         "api_latency_ms": now_ms() - start,
-#         "count": len(data),
-#         "data": data,
-#     })
-
-
-# @bp.get("/health")
-# def health():
-#     try:
-#         run_query("SELECT 1;")
-#         return {"db": "ok", "status": "running"}
-#     except Exception:
-#         return {"db": "down", "status": "error"}, 500
-
-
-# @bp.get("/stats")
-# def stats():
-#     row = run_query("SELECT COUNT(*) AS total_records FROM unified_data;").mappings().first()
-#     total_records = row["total_records"] if row is not None else 0
-#     return {"total_records": total_records}
-
-
-
-
-from flask import Blueprint, jsonify, request
-from core.db import run_query
-from core.utils import generate_request_id, now_ms
+from core.db import fetch_all, fetch_one
 
 bp = Blueprint("api", __name__)
 
 
-@bp.get("/data")
+@bp.route("/data", methods=["GET"])
 def get_data():
-    start = now_ms()
-
-    # Simple pagination
-    try:
-        page = int(request.args.get("page", 1))
-        page_size = int(request.args.get("page_size", 50))
-    except ValueError:
-        page, page_size = 1, 50
-
-    if page < 1:
-        page = 1
-    if page_size < 1 or page_size > 100:
-        page_size = 50
+    start = time.time()
+    page = int(request.args.get("page", 1))
+    page_size = int(request.args.get("page_size", 50))
+    source = request.args.get("source")
 
     offset = (page - 1) * page_size
 
-    # Optional source filter ?source=csv/rss/gemini_2_5_flash
-    source = request.args.get("source")
+    base_query = "SELECT * FROM unified_data"
+    params = {}
 
     if source:
-        rows = run_query(
-            """
-            SELECT id, source, text, created_at
-            FROM unified_data
-            WHERE source = :source
-            ORDER BY id DESC
-            LIMIT :limit OFFSET :offset
-            """,
-            {"source": source, "limit": page_size, "offset": offset},
-        ).mappings().all()
+        base_query += " WHERE source = :source"
+        params["source"] = source
 
-        total_row = run_query(
-            "SELECT COUNT(*) AS c FROM unified_data WHERE source = :source",
-            {"source": source},
-        ).mappings().first()
-    else:
-        rows = run_query(
-            """
-            SELECT id, source, text, created_at
-            FROM unified_data
-            ORDER BY id DESC
-            LIMIT :limit OFFSET :offset
-            """,
-            {"limit": page_size, "offset": offset},
-        ).mappings().all()
+    base_query += " ORDER BY created_at DESC LIMIT :limit OFFSET :offset"
+    params["limit"] = page_size
+    params["offset"] = offset
 
-        total_row = run_query(
-            "SELECT COUNT(*) AS c FROM unified_data"
-        ).mappings().first()
+    rows = fetch_all(base_query, params)
+    count_row = fetch_one("SELECT COUNT(*) AS total FROM unified_data")
+    total = count_row["total"] if count_row else 0
 
-    data = [dict(row) for row in rows]
-    total_count = total_row["c"] if total_row else 0
+    latency_ms = int((time.time() - start) * 1000)
 
-    return jsonify({
-        "request_id": generate_request_id(),
-        "api_latency_ms": now_ms() - start,
-        "page": page,
-        "page_size": page_size,
-        "count": len(data),
-        "total": total_count,
-        "data": data,
-    })
+    return jsonify(
+        {
+            "request_id": str(uuid.uuid4()),
+            "api_latency_ms": latency_ms,
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "count": len(rows),
+            "data": [dict(r) for r in rows],  # convert RowMapping -> dict
+        }
+    )
 
 
-@bp.get("/health")
+@bp.route("/health", methods=["GET"])
 def health():
+    start = time.time()
+    request_id = str(uuid.uuid4())
+
+    db_status = "ok"
+    etl_status = "unknown"
+    last_run = None
+    db_info = None
+
+    # DB connectivity check
     try:
-        run_query("SELECT 1;")
-        return {"db": "ok", "status": "running"}
+        ping = fetch_one("SELECT NOW() AS db_time")
+        if ping and ping["db_time"] is not None:
+            db_info = {"db_time": ping["db_time"].isoformat()}
+        else:
+            db_info = {"db_time": None}
+    except Exception as e:
+        db_status = "error"
+        db_info = {"error": str(e)}
+
+    # ETL last run summary (if table exists)
+    try:
+        run = fetch_one(
+            "SELECT status, started_at, finished_at "
+            "FROM etl_runs ORDER BY id DESC LIMIT 1"
+        )
+        if run:
+            etl_status = run["status"]
+            last_run = {
+                "status": run["status"],
+                "started_at": run["started_at"].isoformat()
+                if run["started_at"]
+                else None,
+                "finished_at": run["finished_at"].isoformat()
+                if run["finished_at"]
+                else None,
+            }
     except Exception:
-        return {"db": "down", "status": "error"}, 500
+        # leave etl_status as "unknown"
+        pass
 
+    latency_ms = int((time.time() - start) * 1000)
 
-@bp.get("/stats")
-def stats():
-    row = run_query(
-        "SELECT COUNT(*) AS total_records FROM unified_data;"
-    ).mappings().first()
-    total_records = row["total_records"] if row is not None else 0
-    return {"total_records": total_records}
+    return jsonify(
+        {
+            "request_id": request_id,
+            "api_latency_ms": latency_ms,
+            "db": db_status,
+            "db_info": db_info,
+            "etl_status": etl_status,
+            "last_run": last_run,
+        }
+    )

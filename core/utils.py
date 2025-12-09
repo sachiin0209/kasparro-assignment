@@ -1,8 +1,10 @@
 import uuid
-import time
+from datetime import datetime, timezone
 
-def generate_request_id():
+
+def make_request_id() -> str:
     return str(uuid.uuid4())
 
-def now_ms():
-    return int(time.time() * 1000)
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
